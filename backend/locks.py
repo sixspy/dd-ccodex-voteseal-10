@@ -1,6 +1,7 @@
 """资源争用锁。"""
 from __future__ import annotations
 
+import sqlite3
 import time
 from typing import Annotated
 
@@ -19,6 +20,12 @@ class LockBody(BaseModel):
 
 
 def try_acquire(conn, resource_key: str, holder: str, reason: str = "") -> bool:
+    """跨连接互斥占用。
+
+    依赖 resource_locks.resource_key 的 UNIQUE 约束做真互斥：
+    并发占用时 INSERT 由 SQLite 裁决，败者收 IntegrityError 并归一为 False，
+    绝不把裸库异常抛给上层（无锁双成事故面）。
+    """
     existing = conn.execute(
         "SELECT * FROM resource_locks WHERE resource_key=?", (resource_key,)
     ).fetchone()
@@ -26,10 +33,13 @@ def try_acquire(conn, resource_key: str, holder: str, reason: str = "") -> bool:
         return False
     if existing:
         return True
-    conn.execute(
-        "INSERT INTO resource_locks(resource_key,holder,reason,created_at) VALUES(?,?,?,?)",
-        (resource_key, holder, reason, time.time()),
-    )
+    try:
+        conn.execute(
+            "INSERT INTO resource_locks(resource_key,holder,reason,created_at) VALUES(?,?,?,?)",
+            (resource_key, holder, reason, time.time()),
+        )
+    except sqlite3.IntegrityError:
+        return False
     return True
 
 

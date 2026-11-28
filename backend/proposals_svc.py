@@ -1,14 +1,20 @@
 """提案生命周期。"""
 from __future__ import annotations
 
-import time
-
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
+import policies
 from auth import current_user, require_roles
 from db import audit, connect, row_to_dict, rows_to_list
-from policies import assert_council_active, assert_proposal_status, assert_snapshot_status, quorum_ok
+from policies import (
+    assert_council_active,
+    assert_proposal_status,
+    assert_snapshot_status,
+    effective_ballot_totals,
+    quorum_ok,
+    voting_is_closed,
+)
 
 router = APIRouter(prefix="/api/proposals", tags=["proposals"])
 
@@ -40,11 +46,29 @@ def get_proposal(proposal_id: int, user=Depends(current_user)):
         if not row:
             raise HTTPException(404, "提案不存在")
         data = row_to_dict(row)
-        data["ballots"] = rows_to_list(
+        ends_at = row["voting_ends_at"]
+        ballots = rows_to_list(
             conn.execute(
-                "SELECT * FROM ballots WHERE proposal_id=? ORDER BY id", (proposal_id,)
+                """
+                SELECT b.*,
+                       CASE WHEN p.voting_ends_at IS NOT NULL
+                                 AND b.created_at >= p.voting_ends_at
+                            THEN 1 ELSE 0 END AS late
+                FROM ballots b
+                JOIN proposals p ON p.id = b.proposal_id
+                WHERE b.proposal_id=? ORDER BY b.id
+                """,
+                (proposal_id,),
             ).fetchall()
         )
+        for b in ballots:
+            b["late"] = bool(b["late"])
+        data["ballots"] = ballots
+        # 截止态与票面同核，迟到票单独清册（秘书只核截止戳与迟到票号）
+        data["voting_closed"] = voting_is_closed(row)
+        data["voting_ends_at"] = ends_at
+        data["server_time"] = policies.time.time()
+        data["late_ballots"] = [b["code"] for b in ballots if b["late"]]
         return data
 
 
@@ -67,7 +91,7 @@ def create_proposal(body: ProposalIn, user=Depends(require_roles("admin", "deleg
                 body.calldata_digest,
                 "draft",
                 user["username"],
-                time.time(),
+                policies.time.time(),
                 body.note,
             ),
         )
@@ -87,7 +111,7 @@ def publish_proposal(proposal_id: int, body: PublishIn, user=Depends(require_rol
         assert_snapshot_status(snap, "frozen")
         if snap["council_id"] != prop["council_id"]:
             raise HTTPException(409, "快照与议事会不匹配")
-        now = time.time()
+        now = policies.time.time()
         conn.execute(
             "UPDATE proposals SET status='voting', snapshot_id=?, published_at=?, voting_ends_at=? WHERE id=?",
             (body.snapshot_id, now, now + body.voting_secs, proposal_id),
@@ -102,16 +126,19 @@ def tally_proposal(proposal_id: int, user=Depends(require_roles("admin", "delega
     with connect() as conn:
         prop = conn.execute("SELECT * FROM proposals WHERE id=?", (proposal_id,)).fetchone()
         assert_proposal_status(prop, "voting")
-        if prop["voting_ends_at"] and time.time() < prop["voting_ends_at"]:
+        # 截止闸与投票写路径共用唯一口径
+        if not voting_is_closed(prop):
             raise HTTPException(409, "投票未结束")
         council = conn.execute("SELECT * FROM councils WHERE id=?", (prop["council_id"],)).fetchone()
         snap = conn.execute(
             "SELECT * FROM power_snapshots WHERE id=?", (prop["snapshot_id"],)
         ).fetchone()
+        # 计票只认截止前正式票；迟到票不进通过线与法定人数
+        totals = effective_ballot_totals(conn, proposal_id, prop["voting_ends_at"])
         reached, passed = quorum_ok(
-            prop["yes_power"],
-            prop["no_power"],
-            prop["abstain_power"],
+            totals["yes_power"],
+            totals["no_power"],
+            totals["abstain_power"],
             snap["total_power"],
             council["quorum_bps"],
             council["pass_bps"],
@@ -120,7 +147,13 @@ def tally_proposal(proposal_id: int, user=Depends(require_roles("admin", "delega
         if not reached:
             status = "failed"
         conn.execute("UPDATE proposals SET status=? WHERE id=?", (status, proposal_id))
-        audit(conn, user["username"], "proposal.tally", prop["code"], status)
+        audit(
+            conn,
+            user["username"],
+            "proposal.tally",
+            prop["code"],
+            f"{status} late_ballots={totals['late_ballot_count']} late_power={totals['late_power']}",
+        )
         conn.commit()
         return get_proposal(proposal_id, user)
 

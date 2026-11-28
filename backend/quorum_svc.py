@@ -3,16 +3,21 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException
 
+import policies
 from auth import current_user
 from db import connect, row_to_dict
-from policies import quorum_ok
+from policies import effective_ballot_totals, quorum_ok, voting_is_closed
 
 router = APIRouter(prefix="/api/quorum", tags=["quorum"])
 
 
 @router.get("/preview/{proposal_id}")
 def preview(proposal_id: int, user=Depends(current_user)):
-    """按当前票面与议事会阈值预估是否达法定人数 / 是否通过。"""
+    """按截止前正式票面与议事会阈值预估法定人数 / 通过线。
+
+    迟到票（created_at >= voting_ends_at）一律剔除出席，单列迟到清册，
+    防止把影子迟到票当有效出席的假绿。
+    """
     with connect() as conn:
         prop = conn.execute("SELECT * FROM proposals WHERE id=?", (proposal_id,)).fetchone()
         if not prop:
@@ -28,9 +33,12 @@ def preview(proposal_id: int, user=Depends(current_user)):
                 "SELECT * FROM power_snapshots WHERE id=?", (prop["snapshot_id"],)
             ).fetchone()
             total = float(snap["total_power"]) if snap else 0.0
-        yes = float(prop["yes_power"])
-        no = float(prop["no_power"])
-        abstain = float(prop["abstain_power"])
+        totals = effective_ballot_totals(conn, proposal_id, prop["voting_ends_at"])
+        yes = float(totals["yes_power"])
+        no = float(totals["no_power"])
+        abstain = float(totals["abstain_power"])
+        late_power = float(totals["late_power"])
+        late_count = int(totals["late_ballot_count"])
         cast = yes + no + abstain
         reached, passed = quorum_ok(
             yes, no, abstain, total, council["quorum_bps"], council["pass_bps"]
@@ -45,10 +53,16 @@ def preview(proposal_id: int, user=Depends(current_user)):
             },
             "total_power": total,
             "cast_power": cast,
+            "effective_yes_power": yes,
+            "late_power": late_power,
+            "late_ballot_count": late_count,
             "turnout_bps": int((cast / total) * 10000) if total > 0 else 0,
             "yes_share_bps": int((yes / cast) * 10000) if cast > 0 else 0,
             "quorum_reached": reached,
             "would_pass": passed,
+            "voting_closed": voting_is_closed(prop),
+            "voting_ends_at": prop["voting_ends_at"],
+            "server_time": policies.time.time(),
             "gap_to_quorum": max(0.0, total * council["quorum_bps"] / 10000 - cast),
             "gap_to_pass": max(0.0, cast * council["pass_bps"] / 10000 - yes) if cast else None,
         }
@@ -74,10 +88,11 @@ def council_matrix(council_id: int, user=Depends(current_user)):
                     (prop["snapshot_id"],),
                 ).fetchone()
                 total = float(snap["total_power"]) if snap else 0.0
+            totals = effective_ballot_totals(conn, prop["id"], prop["voting_ends_at"])
             reached, passed = quorum_ok(
-                prop["yes_power"],
-                prop["no_power"],
-                prop["abstain_power"],
+                totals["yes_power"],
+                totals["no_power"],
+                totals["abstain_power"],
                 total,
                 council["quorum_bps"],
                 council["pass_bps"],
@@ -87,10 +102,14 @@ def council_matrix(council_id: int, user=Depends(current_user)):
                     "proposal_id": prop["id"],
                     "code": prop["code"],
                     "status": prop["status"],
-                    "yes_power": prop["yes_power"],
-                    "no_power": prop["no_power"],
-                    "abstain_power": prop["abstain_power"],
+                    "yes_power": totals["yes_power"],
+                    "no_power": totals["no_power"],
+                    "abstain_power": totals["abstain_power"],
                     "total_power": total,
+                    "late_power": totals["late_power"],
+                    "late_ballot_count": totals["late_ballot_count"],
+                    "voting_closed": voting_is_closed(prop),
+                    "voting_ends_at": prop["voting_ends_at"],
                     "quorum_reached": reached,
                     "would_pass": passed,
                 }

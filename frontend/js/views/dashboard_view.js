@@ -21,7 +21,8 @@ window.VSDashboard = {
         '可执行': d.timelock_ready,
         '执行回执': d.receipts,
         '否决': d.vetoes,
-        '争用锁': d.open_locks
+        '争用锁': d.open_locks,
+        '截止拒票': d.late_ballots_rejected
       }" :key="k"><div class="k">{{ k }}</div><div class="v">{{ v }}</div></div>
     </div>
     <div class="panel" v-if="d">

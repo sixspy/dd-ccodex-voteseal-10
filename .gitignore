@@ -1,0 +1,6 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+data/test_*.db
+data/test_race_ballot_deadline.db

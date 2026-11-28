@@ -25,6 +25,9 @@ def dashboard(user=Depends(current_user)):
         queue_queued = c("SELECT COUNT(*) FROM timelock_queue WHERE status='queued'")
         frozen_snaps = c("SELECT COUNT(*) FROM power_snapshots WHERE status='frozen'")
         active_delegates = c("SELECT COUNT(*) FROM delegates WHERE status='active'")
+        late_rejected = c(
+            "SELECT COUNT(*) FROM audit_logs WHERE action='ballot.rejected'"
+        )
         return {
             "product": PRODUCT_META["name"],
             "domain": PRODUCT_META["domain"],
@@ -39,4 +42,5 @@ def dashboard(user=Depends(current_user)):
             "receipts": c("SELECT COUNT(*) FROM execution_receipts"),
             "vetoes": c("SELECT COUNT(*) FROM veto_records"),
             "open_locks": c("SELECT COUNT(*) FROM resource_locks"),
+            "late_ballots_rejected": late_rejected,
         }

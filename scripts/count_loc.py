@@ -2,7 +2,7 @@ from __future__ import annotations
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-SKIP_DIRS = {"node_modules", "__pycache__", ".git", ".pytest_cache", "data", "scripts"}
+SKIP_DIRS = {"node_modules", "__pycache__", ".git", ".pytest_cache", ".venv", "data", "scripts"}
 EXTS = {".py", ".js", ".html", ".css", ".vue"}
 
 
@@ -12,7 +12,7 @@ def main() -> None:
     for p in ROOT.rglob("*"):
         if not p.is_file():
             continue
-        if any(part in SKIP_DIRS for part in p.parts):
+        if any(part in SKIP_DIRS or part.startswith(".") for part in p.parts):
             continue
         if p.name == "vue.global.prod.js":
             continue
